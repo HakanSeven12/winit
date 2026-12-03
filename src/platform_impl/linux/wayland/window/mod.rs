@@ -410,6 +410,15 @@ impl Window {
     #[inline]
     pub fn set_window_level(&self, _level: WindowLevel) {}
 
+    /// Sets this window's parent via `xdg_toplevel.set_parent`, keeping it
+    /// stacked above `parent` on Wayland compositors.
+    #[inline]
+    pub fn set_parent(&self, parent: Option<&Window>) {
+        self.window
+            .xdg_toplevel()
+            .set_parent(parent.map(|p| p.window.xdg_toplevel()));
+    }
+
     #[inline]
     pub(crate) fn set_window_icon(&self, _window_icon: Option<PlatformIcon>) {}
 

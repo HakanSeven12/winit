@@ -144,6 +144,37 @@ impl<T: 'static> EventLoop<T> {
             .map_err(|error| error.error);
         map_err!(result, WaylandError::Calloop)?;
 
+        // Register Wayland DnD command channel (start_drag, xdg-toplevel-drag-v1, accepted MIMEs).
+        winit_state.dnd_state.awakener = Some(event_loop_awakener.clone());
+        let (dnd_cmd_tx, dnd_cmd_rx) = calloop::channel::channel();
+        let supports_toplevel_drag = winit_state.dnd_state.supports_toplevel_drag();
+        super::seat::data_device::register_command_sender(dnd_cmd_tx, supports_toplevel_drag);
+        let dnd_qh = queue_handle.clone();
+        let dnd_conn = connection.clone();
+        let result = event_loop
+            .handle()
+            .insert_source(dnd_cmd_rx, move |event, _, winit_state: &mut WinitState| {
+                if let calloop::channel::Event::Msg(cmd) = event {
+                    winit_state.handle_dnd_command(cmd, &dnd_qh, &dnd_conn);
+                }
+            })
+            .map_err(|error| error.error);
+        map_err!(result, WaylandError::Calloop)?;
+
+        // Register Wayland DnD async result channel (external file / generic drop pipe reads).
+        let (dnd_async_tx, dnd_async_rx) = calloop::channel::channel();
+        winit_state.dnd_state.async_result_tx = Some(dnd_async_tx);
+        let dnd_async_conn = connection.clone();
+        let result = event_loop
+            .handle()
+            .insert_source(dnd_async_rx, move |event, _, winit_state: &mut WinitState| {
+                if let calloop::channel::Event::Msg(res) = event {
+                    winit_state.handle_dnd_async_result(res, &dnd_async_conn);
+                }
+            })
+            .map_err(|error| error.error);
+        map_err!(result, WaylandError::Calloop)?;
+
         let window_target = ActiveEventLoop {
             connection: connection.clone(),
             wayland_dispatcher: wayland_dispatcher.clone(),

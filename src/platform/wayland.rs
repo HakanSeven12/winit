@@ -72,9 +72,20 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
 }
 
 /// Additional methods on [`Window`] that are specific to Wayland.
-pub trait WindowExtWayland {}
+pub trait WindowExtWayland {
+    /// Sets this window's parent via `xdg_toplevel.set_parent`, keeping it
+    /// stacked above `parent` on Wayland compositors.
+    ///
+    /// Pass `None` to clear the parent relationship. No-op when not running on Wayland.
+    fn set_parent(&self, parent: Option<&Window>);
+}
 
-impl WindowExtWayland for Window {}
+impl WindowExtWayland for Window {
+    #[inline]
+    fn set_parent(&self, parent: Option<&Window>) {
+        self.window.set_parent(parent.map(|p| &p.window));
+    }
+}
 
 /// Additional methods on [`WindowAttributes`] that are specific to Wayland.
 pub trait WindowAttributesExtWayland {
@@ -108,4 +119,12 @@ impl MonitorHandleExtWayland for MonitorHandle {
     fn native_id(&self) -> u32 {
         self.inner.native_identifier()
     }
+}
+
+/// Native Wayland drag-and-drop (`wl_data_device`) and `xdg-toplevel-drag-v1` helpers.
+pub mod dnd {
+    pub use crate::platform_impl::wayland::dnd::{
+        drain_events, parse_uri_list_bytes, set_accepted_mimes, start_drag,
+        toplevel_drag_supported, DragEvent, DragIcon, DragOutcome,
+    };
 }

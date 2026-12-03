@@ -12,6 +12,7 @@ use crate::dpi::{LogicalSize, PhysicalSize};
 pub use crate::platform_impl::platform::{OsError, WindowId};
 pub use event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 pub use output::{MonitorHandle, VideoModeHandle};
+pub use seat::data_device as dnd;
 pub use window::Window;
 
 mod event_loop;

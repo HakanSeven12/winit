@@ -26,7 +26,7 @@ use sctk::subcompositor::SubcompositorState;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
-    PointerConstraintsState, RelativePointerState, TextInputState, WinitPointerData,
+    DndState, PointerConstraintsState, RelativePointerState, TextInputState, WinitPointerData,
     WinitPointerDataExt, WinitSeatState,
 };
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
@@ -112,6 +112,9 @@ pub struct WinitState {
     /// Loop handle to re-register event sources, such as keyboard repeat.
     pub loop_handle: LoopHandle<'static, Self>,
 
+    /// Wayland drag-and-drop and xdg-toplevel-drag-v1 state.
+    pub(crate) dnd_state: DndState,
+
     /// Whether we have dispatched events to the user thus we want to
     /// send `AboutToWait` and normally wakeup the user.
     pub dispatched_events: bool,
@@ -142,9 +145,11 @@ impl WinitState {
         let monitors = output_state.outputs().map(MonitorHandle::new).collect();
 
         let seat_state = SeatState::new(globals, queue_handle);
+        let mut dnd_state = DndState::new(globals, queue_handle);
 
         let mut seats = AHashMap::default();
         for seat in seat_state.seats() {
+            dnd_state.ensure_seat_device(&seat, queue_handle);
             seats.insert(seat.id(), WinitSeatState::new());
         }
 
@@ -190,6 +195,7 @@ impl WinitState {
             monitors: Arc::new(Mutex::new(monitors)),
             events_sink: EventSink::new(),
             loop_handle,
+            dnd_state,
             // Make it true by default.
             dispatched_events: true,
         })

@@ -507,6 +507,18 @@ impl Window {
         x11_or_wayland!(match self; Window(w) => w.set_window_level(level))
     }
 
+    #[cfg(wayland_platform)]
+    #[inline]
+    pub fn set_parent(&self, parent: Option<&Window>) {
+        if let Window::Wayland(child) = self {
+            let parent = match parent {
+                Some(Window::Wayland(p)) => Some(p),
+                _ => None,
+            };
+            child.set_parent(parent);
+        }
+    }
+
     #[inline]
     pub fn set_window_icon(&self, window_icon: Option<Icon>) {
         x11_or_wayland!(match self; Window(w) => w.set_window_icon(window_icon.map(|icon| icon.inner)))
