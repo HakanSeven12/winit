@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction, ToolType};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -143,6 +143,8 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    /// The mouse buttons last reported held, as Android's button-state bits.
+    mouse_buttons: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -191,6 +193,7 @@ impl<T: 'static> EventLoop<T> {
             pending_redraw: false,
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
+            mouse_buttons: 0,
             combining_accent: None,
         })
     }
@@ -362,6 +365,84 @@ impl<T: 'static> EventLoop<T> {
         self.pending_redraw = pending_redraw;
     }
 
+    /// A mouse reports as one: hover moves the cursor, buttons press and
+    /// release, the wheel scrolls. Reported as touches, it panned like a
+    /// finger and lost hover, the wheel and every button but the first.
+    fn handle_mouse_event<F>(
+        &mut self,
+        motion_event: &android_activity::input::MotionEvent<'_>,
+        callback: &mut F,
+    ) where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        const BUTTONS: [(u32, event::MouseButton); 5] = [
+            (1 << 0, event::MouseButton::Left),
+            (1 << 1, event::MouseButton::Right),
+            (1 << 2, event::MouseButton::Middle),
+            (1 << 3, event::MouseButton::Back),
+            (1 << 4, event::MouseButton::Forward),
+        ];
+
+        let window_id = window::WindowId(WindowId);
+        let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
+        let pointer = motion_event.pointer_at_index(0);
+        let position = PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
+        let mut send = |event: event::WindowEvent, target: &RootAEL| {
+            callback(event::Event::WindowEvent { window_id, event }, target);
+        };
+
+        match motion_event.action() {
+            MotionAction::HoverEnter => {
+                send(event::WindowEvent::CursorEntered { device_id }, self.window_target());
+            },
+            // Sent before every press as well: the cursor stays where it is.
+            MotionAction::HoverExit => return,
+            MotionAction::Scroll => {
+                // Android counts right as positive; winit's x moves the
+                // content, the other way.
+                let x = -pointer.axis_value(Axis::Hscroll);
+                let y = pointer.axis_value(Axis::Vscroll);
+                send(event::WindowEvent::CursorMoved { device_id, position }, self.window_target());
+                send(
+                    event::WindowEvent::MouseWheel {
+                        device_id,
+                        delta: event::MouseScrollDelta::LineDelta(x, y),
+                        phase: event::TouchPhase::Moved,
+                    },
+                    self.window_target(),
+                );
+                return;
+            },
+            _ => {},
+        }
+
+        send(event::WindowEvent::CursorMoved { device_id, position }, self.window_target());
+
+        // Buttons from the held state, so every press has its release
+        // however the actions around it arrive. A mouse that reports no
+        // button state (injected or virtual ones) holds the primary button
+        // between down and up.
+        let reported = motion_event.button_state().0;
+        let held = match motion_event.action() {
+            MotionAction::Cancel => 0,
+            MotionAction::Down if reported == 0 => 1,
+            MotionAction::Move if reported == 0 && self.mouse_buttons == 1 => 1,
+            _ => reported,
+        };
+        let changed = held ^ self.mouse_buttons;
+        self.mouse_buttons = held;
+        for (bit, button) in BUTTONS {
+            if changed & bit != 0 {
+                let state = if held & bit != 0 {
+                    event::ElementState::Pressed
+                } else {
+                    event::ElementState::Released
+                };
+                send(event::WindowEvent::MouseInput { device_id, state, button }, self.window_target());
+            }
+        }
+    }
+
     fn handle_input_event<F>(
         &mut self,
         android_app: &AndroidApp,
@@ -373,6 +454,12 @@ impl<T: 'static> EventLoop<T> {
     {
         let mut input_status = InputStatus::Handled;
         match event {
+            InputEvent::MotionEvent(motion_event)
+                if motion_event.pointer_count() > 0
+                    && motion_event.pointer_at_index(0).tool_type() == ToolType::Mouse =>
+            {
+                self.handle_mouse_event(motion_event, callback);
+            },
             InputEvent::MotionEvent(motion_event) => {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
