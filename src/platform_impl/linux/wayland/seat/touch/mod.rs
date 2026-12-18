@@ -21,7 +21,7 @@ impl TouchHandler for WinitState {
         _: &Connection,
         _: &QueueHandle<Self>,
         touch: &WlTouch,
-        _: u32,
+        serial: u32,
         _: u32,
         surface: WlSurface,
         id: i32,
@@ -40,6 +40,8 @@ impl TouchHandler for WinitState {
                 return;
             },
         };
+
+        self.dnd_state.record_input_serial(touch.seat(), serial);
 
         // Update the state of the point.
         let location = LogicalPosition::<f64>::from(position);
@@ -64,7 +66,7 @@ impl TouchHandler for WinitState {
         _: &Connection,
         _: &QueueHandle<Self>,
         touch: &WlTouch,
-        _: u32,
+        serial: u32,
         _: u32,
         id: i32,
     ) {
@@ -75,6 +77,8 @@ impl TouchHandler for WinitState {
                 return;
             },
         };
+
+        self.dnd_state.record_input_serial(touch.seat(), serial);
 
         // Remove the touch point.
         let touch_point = match seat_state.touch_map.remove(&id) {

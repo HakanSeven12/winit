@@ -61,7 +61,7 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     warn!("unknown keymap format 0x{:x}", value)
                 },
             },
-            WlKeyboardEvent::Enter { surface, .. } => {
+            WlKeyboardEvent::Enter { serial, surface, .. } => {
                 let window_id = wayland::make_wid(&surface);
 
                 // Mark the window as focused.
@@ -74,6 +74,9 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     },
                     None => return,
                 };
+
+                state.dnd_state.record_input_serial(&data.seat, serial);
+                state.dnd_state.focused_seat = Some(data.seat.clone());
 
                 // Drop the repeat, if there were any.
                 keyboard_state.current_repeat = None;
@@ -120,6 +123,14 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                 // We don't need to update it above, because the next `Enter` will overwrite
                 // anyway.
                 *data.window_id.lock().unwrap() = None;
+                if state
+                    .dnd_state
+                    .focused_seat
+                    .as_ref()
+                    .is_some_and(|seat| seat.id() == data.seat.id())
+                {
+                    state.dnd_state.focused_seat = None;
+                }
 
                 if !focused {
                     // Notify that no modifiers are being pressed.
@@ -131,7 +142,9 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
                 }
             },
-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+            WlKeyboardEvent::Key { serial, key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+                state.dnd_state.record_input_serial(&data.seat, serial);
+                state.dnd_state.focused_seat = Some(data.seat.clone());
                 let key = key + 8;
 
                 key_input(
@@ -203,7 +216,13 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
                     })
                     .ok();
             },
-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Released), .. } => {
+            WlKeyboardEvent::Key {
+                serial,
+                key,
+                state: WEnum::Value(WlKeyState::Released),
+                ..
+            } => {
+                state.dnd_state.record_input_serial(&data.seat, serial);
                 let key = key + 8;
 
                 key_input(

@@ -128,3 +128,11 @@ pub mod dnd {
         toplevel_drag_supported, DragEvent, DragIcon, DragOutcome,
     };
 }
+
+/// Native Wayland clipboard (`wl_data_device` selection) helpers.
+pub mod clipboard {
+    pub use crate::platform_impl::wayland::dnd::clipboard::{
+        format_uri_list, is_available, read_clipboard, select_preferred_mime, write_clipboard,
+        ClipboardError,
+    };
+}

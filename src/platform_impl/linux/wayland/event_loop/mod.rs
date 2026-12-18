@@ -148,7 +148,12 @@ impl<T: 'static> EventLoop<T> {
         winit_state.dnd_state.awakener = Some(event_loop_awakener.clone());
         let (dnd_cmd_tx, dnd_cmd_rx) = calloop::channel::channel();
         let supports_toplevel_drag = winit_state.dnd_state.supports_toplevel_drag();
-        super::seat::data_device::register_command_sender(dnd_cmd_tx, supports_toplevel_drag);
+        let supports_data_device = winit_state.dnd_state.manager.is_some();
+        super::seat::data_device::register_command_sender(
+            dnd_cmd_tx,
+            supports_toplevel_drag,
+            supports_data_device,
+        );
         let dnd_qh = queue_handle.clone();
         let dnd_conn = connection.clone();
         let result = event_loop

@@ -7,11 +7,15 @@
 //!    and `xdg-toplevel-drag-v1` live toplevel attachment), exposed through
 //!    `winit::platform::wayland::dnd`.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, OnceLock};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
 
 use ahash::AHashMap;
 use tracing::warn;
@@ -19,8 +23,8 @@ use tracing::warn;
 use sctk::compositor::SurfaceData;
 use sctk::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use sctk::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
-use sctk::data_device_manager::data_source::{DataSourceHandler, DragSource};
-use sctk::data_device_manager::{DataDeviceManagerState, WritePipe};
+use sctk::data_device_manager::data_source::{CopyPasteSource, DataSourceHandler, DragSource};
+use sctk::data_device_manager::{DataDeviceManagerState, ReadPipe, WritePipe};
 use sctk::globals::GlobalData;
 use sctk::reexports::calloop;
 use sctk::reexports::client::backend::ObjectId;
@@ -48,6 +52,12 @@ const URI_LIST_MIME: &str = "text/uri-list";
 
 /// Maximum bytes read from an external drop offer pipe.
 const MAX_OFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum bytes read from a Wayland clipboard selection offer pipe (64 MiB).
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Timeout for reading from a Wayland clipboard selection offer pipe.
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ── Public API types re-exported via `winit::platform::wayland::dnd` ───────
 
@@ -103,7 +113,6 @@ pub enum DragEvent {
 }
 
 /// Commands posted from application/runtime code to the Wayland event loop.
-#[derive(Debug)]
 pub(crate) enum DndCommand {
     StartDrag {
         drag_id: u64,
@@ -114,6 +123,25 @@ pub(crate) enum DndCommand {
         toplevel: Option<(WindowId, i32, i32)>,
     },
     SetAcceptedMimes(Vec<String>),
+    ReadClipboard {
+        mime_candidates: Vec<String>,
+        reply: SyncSender<Result<ClipboardReadReply, ClipboardError>>,
+    },
+    WriteClipboard {
+        entries: Vec<(String, Vec<u8>)>,
+        reply: SyncSender<Result<(), ClipboardError>>,
+    },
+}
+
+pub(crate) enum ClipboardReadReply {
+    Empty,
+    Immediate(String, Vec<u8>),
+    Pipe(String, ReadPipe),
+}
+
+struct ActiveClipboardSource {
+    source: CopyPasteSource,
+    entries: Vec<(String, Vec<u8>)>,
 }
 
 /// Async result posted back from a helper pipe-reader thread to the Wayland event loop.
@@ -135,7 +163,212 @@ pub(crate) enum DndAsyncResult {
 static EVENTS: OnceLock<Mutex<Vec<DragEvent>>> = OnceLock::new();
 static CMD_SENDER: OnceLock<Mutex<Option<calloop::channel::Sender<DndCommand>>>> = OnceLock::new();
 static SUPPORTS_TOPLEVEL_DRAG: AtomicBool = AtomicBool::new(false);
+static SUPPORTS_DATA_DEVICE: AtomicBool = AtomicBool::new(false);
+static EVENT_LOOP_THREAD_ID: OnceLock<Mutex<Option<ThreadId>>> = OnceLock::new();
 static NEXT_DRAG_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Errors returned by [`clipboard::read_clipboard`] and [`clipboard::write_clipboard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardError {
+    /// Wayland `wl_data_device_manager` is not available on this connection.
+    Unavailable,
+    /// No recent input serial (`wl_keyboard`, `wl_pointer`, or `wl_touch`) is available
+    /// to authorize `wl_data_device.set_selection`.
+    NoSerial,
+    /// Reading from or writing to the Wayland selection pipe failed.
+    Io(String),
+}
+
+impl std::fmt::Display for ClipboardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => write!(f, "Wayland clipboard is unavailable"),
+            Self::NoSerial => write!(f, "no Wayland input serial available for set_selection"),
+            Self::Io(msg) => write!(f, "Wayland clipboard I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ClipboardError {}
+
+/// Native Wayland `wl_data_device` clipboard helpers.
+pub mod clipboard {
+    pub use super::{
+        format_uri_list, is_clipboard_available as is_available, read_clipboard,
+        select_preferred_mime, write_clipboard, ClipboardError,
+    };
+}
+
+/// Returns `true` if the Wayland clipboard bridge has an active `wl_data_device_manager`.
+pub fn is_clipboard_available() -> bool {
+    SUPPORTS_DATA_DEVICE.load(Ordering::Relaxed)
+}
+
+/// Picks the first MIME type from `candidates` that appears in `offered`.
+pub fn select_preferred_mime(offered: &[String], candidates: &[&str]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|candidate| offered.iter().any(|m| m == *candidate))
+        .map(|m| (*m).to_string())
+}
+
+/// Formats local filesystem paths as an RFC 2483 `text/uri-list` payload.
+pub fn format_uri_list(paths: &[PathBuf]) -> Vec<u8> {
+    let mut out = String::new();
+    for path in paths {
+        let raw = path.to_string_lossy();
+        out.push_str("file://");
+        for byte in raw.as_bytes() {
+            match byte {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'~'
+                | b'/' => out.push(*byte as char),
+                b => out.push_str(&format!("%{:02X}", b)),
+            }
+        }
+        out.push_str("\r\n");
+    }
+    out.into_bytes()
+}
+
+fn read_pipe_with_timeout(
+    mut pipe: ReadPipe,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, ClipboardError> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: `fd` is an open file descriptor owned by `pipe` for the duration of this function.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(ClipboardError::Io(std::io::Error::last_os_error().to_string()));
+    }
+    // SAFETY: `fd` is valid and `flags | libc::O_NONBLOCK` is a valid file status flag mask.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(ClipboardError::Io(std::io::Error::last_os_error().to_string()));
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        if buf.len() >= max_bytes {
+            break;
+        }
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes - buf.len();
+                buf.extend_from_slice(&chunk[..n.min(remaining)]);
+            },
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a valid `libc::pollfd` of length 1 and `fd` is open.
+                let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+                if rc == 0 {
+                    return Ok(None);
+                }
+                if rc < 0 {
+                    let os_err = std::io::Error::last_os_error();
+                    if os_err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(ClipboardError::Io(os_err.to_string()));
+                }
+            },
+            Err(err) => return Err(ClipboardError::Io(err.to_string())),
+        }
+    }
+
+    Ok(Some(buf))
+}
+
+fn is_on_event_loop_thread() -> bool {
+    EVENT_LOOP_THREAD_ID
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| *guard)
+        .is_some_and(|id| id == std::thread::current().id())
+}
+
+fn send_clipboard_command(cmd: DndCommand) -> Result<(), ClipboardError> {
+    let slot = CMD_SENDER.get().ok_or(ClipboardError::Unavailable)?;
+    let guard = slot.lock().map_err(|_| ClipboardError::Unavailable)?;
+    let sender = guard.as_ref().ok_or(ClipboardError::Unavailable)?;
+    sender.send(cmd).map_err(|_| ClipboardError::Unavailable)
+}
+
+/// Reads the current Wayland selection using the first matching MIME type in `mime_candidates`.
+pub fn read_clipboard(
+    mime_candidates: &[&str],
+) -> Result<Option<(String, Vec<u8>)>, ClipboardError> {
+    if !is_clipboard_available() {
+        return Err(ClipboardError::Unavailable);
+    }
+    if is_on_event_loop_thread() {
+        return Err(ClipboardError::Io(
+            "cannot block Wayland event loop thread".into(),
+        ));
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    send_clipboard_command(DndCommand::ReadClipboard {
+        mime_candidates: mime_candidates.iter().map(|s| (*s).to_string()).collect(),
+        reply: tx,
+    })?;
+
+    match rx.recv_timeout(CLIPBOARD_READ_TIMEOUT) {
+        Ok(Ok(ClipboardReadReply::Empty)) => Ok(None),
+        Ok(Ok(ClipboardReadReply::Immediate(mime, data))) => Ok(Some((mime, data))),
+        Ok(Ok(ClipboardReadReply::Pipe(mime, pipe))) => {
+            Ok(read_pipe_with_timeout(pipe, MAX_CLIPBOARD_BYTES, CLIPBOARD_READ_TIMEOUT)?
+                .map(|data| (mime, data)))
+        },
+        Ok(Err(err)) => Err(err),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(ClipboardError::Unavailable),
+    }
+}
+
+/// Writes `entries` (pairs of `(mime_type, payload)`) to the Wayland selection.
+pub fn write_clipboard(entries: Vec<(String, Vec<u8>)>) -> Result<(), ClipboardError> {
+    if !is_clipboard_available() {
+        return Err(ClipboardError::Unavailable);
+    }
+    if is_on_event_loop_thread() {
+        return Err(ClipboardError::Io(
+            "cannot block Wayland event loop thread".into(),
+        ));
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    send_clipboard_command(DndCommand::WriteClipboard { entries, reply: tx })?;
+
+    match rx.recv_timeout(CLIPBOARD_READ_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => Err(ClipboardError::Io(
+            "timed out waiting for Wayland event loop".into(),
+        )),
+    }
+}
 
 fn events_buf() -> &'static Mutex<Vec<DragEvent>> {
     EVENTS.get_or_init(|| Mutex::new(Vec::new()))
@@ -150,8 +383,14 @@ fn push_drag_event(event: DragEvent) {
 pub(crate) fn register_command_sender(
     sender: calloop::channel::Sender<DndCommand>,
     supports_toplevel_drag: bool,
+    supports_data_device: bool,
 ) {
     SUPPORTS_TOPLEVEL_DRAG.store(supports_toplevel_drag, Ordering::Relaxed);
+    SUPPORTS_DATA_DEVICE.store(supports_data_device, Ordering::Relaxed);
+    let thread_slot = EVENT_LOOP_THREAD_ID.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = thread_slot.lock() {
+        *guard = Some(std::thread::current().id());
+    }
     let slot = CMD_SENDER.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(sender);
@@ -263,7 +502,10 @@ pub(crate) struct DndState {
     accepted_mimes: Vec<String>,
     active_offer: Option<ActiveOfferKind>,
     active_source: Option<ActiveDragSource>,
+    active_clipboard_source: Option<ActiveClipboardSource>,
     pub(crate) last_pointer_press_serial: Option<(WlSeat, u32)>,
+    pub(crate) last_input_serial: Option<(WlSeat, u32)>,
+    pub(crate) focused_seat: Option<WlSeat>,
     pub(crate) async_result_tx: Option<calloop::channel::Sender<DndAsyncResult>>,
     pub(crate) awakener: Option<calloop::ping::Ping>,
 }
@@ -281,10 +523,17 @@ impl DndState {
             accepted_mimes: Vec::new(),
             active_offer: None,
             active_source: None,
+            active_clipboard_source: None,
             last_pointer_press_serial: None,
+            last_input_serial: None,
+            focused_seat: None,
             async_result_tx: None,
             awakener: None,
         }
+    }
+
+    pub(crate) fn record_input_serial(&mut self, seat: &WlSeat, serial: u32) {
+        self.last_input_serial = Some((seat.clone(), serial));
     }
 
     pub(crate) fn supports_toplevel_drag(&self) -> bool {
@@ -306,6 +555,18 @@ impl DndState {
             if last_seat.id() == seat.id() {
                 self.last_pointer_press_serial = None;
             }
+        }
+        if let Some((last_seat, _)) = &self.last_input_serial {
+            if last_seat.id() == seat.id() {
+                self.last_input_serial = None;
+            }
+        }
+        if self
+            .focused_seat
+            .as_ref()
+            .is_some_and(|focused| focused.id() == seat.id())
+        {
+            self.focused_seat = None;
         }
     }
 
@@ -356,7 +617,123 @@ impl WinitState {
             } => {
                 self.start_wayland_drag(drag_id, origin, mime, data, icon, toplevel, qh, conn);
             },
+            DndCommand::ReadClipboard {
+                mime_candidates,
+                reply,
+            } => {
+                self.handle_read_clipboard(mime_candidates, reply, conn);
+            },
+            DndCommand::WriteClipboard { entries, reply } => {
+                self.handle_write_clipboard(entries, reply, qh, conn);
+            },
         }
+    }
+
+    fn handle_read_clipboard(
+        &self,
+        mime_candidates: Vec<String>,
+        reply: SyncSender<Result<ClipboardReadReply, ClipboardError>>,
+        conn: &Connection,
+    ) {
+        if let Some(active) = &self.dnd_state.active_clipboard_source {
+            for candidate in &mime_candidates {
+                if let Some((mime, data)) = active.entries.iter().find(|(m, _)| m == candidate) {
+                    let _ = reply.send(Ok(ClipboardReadReply::Immediate(
+                        mime.clone(),
+                        data.clone(),
+                    )));
+                    return;
+                }
+            }
+            let _ = reply.send(Ok(ClipboardReadReply::Empty));
+            return;
+        }
+
+        let offer = self
+            .dnd_state
+            .focused_seat
+            .as_ref()
+            .and_then(|seat| self.dnd_state.data_devices.get(&seat.id()))
+            .and_then(|device| device.data().selection_offer())
+            .or_else(|| {
+                self.dnd_state
+                    .data_devices
+                    .values()
+                    .find_map(|device| device.data().selection_offer())
+            });
+
+        let Some(offer) = offer else {
+            let _ = reply.send(Ok(ClipboardReadReply::Empty));
+            return;
+        };
+
+        let candidate_refs: Vec<&str> = mime_candidates.iter().map(String::as_str).collect();
+        let chosen_mime =
+            offer.with_mime_types(|offered| select_preferred_mime(offered, &candidate_refs));
+        let Some(mime) = chosen_mime else {
+            let _ = reply.send(Ok(ClipboardReadReply::Empty));
+            return;
+        };
+
+        match offer.receive(mime.clone()) {
+            Ok(pipe) => {
+                let _ = conn.flush();
+                let _ = reply.send(Ok(ClipboardReadReply::Pipe(mime, pipe)));
+            },
+            Err(err) => {
+                let _ = reply.send(Err(ClipboardError::Io(format!("{err:?}"))));
+            },
+        }
+    }
+
+    fn handle_write_clipboard(
+        &mut self,
+        entries: Vec<(String, Vec<u8>)>,
+        reply: SyncSender<Result<(), ClipboardError>>,
+        qh: &QueueHandle<Self>,
+        conn: &Connection,
+    ) {
+        let Some(focused) = self.dnd_state.focused_seat.clone() else {
+            let _ = reply.send(Err(ClipboardError::NoSerial));
+            return;
+        };
+        let Some((seat, serial)) = self
+            .dnd_state
+            .last_input_serial
+            .clone()
+            .filter(|(s, _)| s.id() == focused.id())
+        else {
+            let _ = reply.send(Err(ClipboardError::NoSerial));
+            return;
+        };
+
+        self.dnd_state.ensure_seat_device(&seat, qh);
+        let Some(manager) = self.dnd_state.manager.as_ref() else {
+            let _ = reply.send(Err(ClipboardError::Unavailable));
+            return;
+        };
+        let Some(device) = self.dnd_state.data_devices.get(&seat.id()) else {
+            let _ = reply.send(Err(ClipboardError::Unavailable));
+            return;
+        };
+
+        if let Some(prev) = self.dnd_state.active_clipboard_source.take() {
+            prev.source.inner().destroy();
+        }
+
+        if entries.is_empty() {
+            device.unset_selection(serial);
+            let _ = conn.flush();
+            let _ = reply.send(Ok(()));
+            return;
+        }
+
+        let source =
+            manager.create_copy_paste_source(qh, entries.iter().map(|(m, _)| m.as_str()));
+        source.set_selection(device, serial);
+        let _ = conn.flush();
+        self.dnd_state.active_clipboard_source = Some(ActiveClipboardSource { source, entries });
+        let _ = reply.send(Ok(()));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -739,8 +1116,32 @@ impl DataDeviceHandler for WinitState {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _data_device: &WlDataDevice,
+        data_device: &WlDataDevice,
     ) {
+        let Some(device) = self
+            .dnd_state
+            .data_devices
+            .values()
+            .find(|d| d.inner().id() == data_device.id())
+        else {
+            return;
+        };
+
+        if let Some(active) = &self.dnd_state.active_clipboard_source {
+            let matches_owned = device.data().selection_offer().is_some_and(|offer| {
+                offer.with_mime_types(|offered| {
+                    active
+                        .entries
+                        .iter()
+                        .all(|(m, _)| offered.iter().any(|o| o == m))
+                })
+            });
+            if !matches_owned {
+                if let Some(prev) = self.dnd_state.active_clipboard_source.take() {
+                    prev.source.inner().destroy();
+                }
+            }
+        }
     }
 
     fn drop_performed(
@@ -900,6 +1301,20 @@ impl DataSourceHandler for WinitState {
                     .spawn(move || {
                         let _ = fd.write_all(&payload);
                     });
+                return;
+            }
+        }
+
+        if let Some(active) = self.dnd_state.active_clipboard_source.as_ref() {
+            if active.source.inner().id() == source.id() {
+                if let Some((_, payload)) = active.entries.iter().find(|(m, _)| *m == mime) {
+                    let payload = payload.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("winit-wayland-clip-write".to_string())
+                        .spawn(move || {
+                            let _ = fd.write_all(&payload);
+                        });
+                }
             }
         }
     }
@@ -918,6 +1333,19 @@ impl DataSourceHandler for WinitState {
         {
             self.dnd_state.finish_active_source(DragOutcome::Cancelled);
             self.dispatched_events = true;
+            let _ = conn.flush();
+            return;
+        }
+
+        if self
+            .dnd_state
+            .active_clipboard_source
+            .as_ref()
+            .is_some_and(|s| s.source.inner().id() == source.id())
+        {
+            if let Some(active) = self.dnd_state.active_clipboard_source.take() {
+                active.source.inner().destroy();
+            }
             let _ = conn.flush();
         }
     }
@@ -1082,5 +1510,36 @@ mod tests {
         rgba_to_premultiplied_argb8888(&rgba, &mut out);
         // Little-endian ARGB8888 = [B, G, R, A]
         assert_eq!(out, [0, 50, 128, 128]);
+    }
+
+    #[test]
+    fn selects_preferred_mime_in_candidate_order() {
+        let offered = vec![
+            "text/html".to_string(),
+            "text/plain;charset=utf-8".to_string(),
+            "UTF8_STRING".to_string(),
+        ];
+        assert_eq!(
+            select_preferred_mime(&offered, &["text/plain;charset=utf-8", "text/plain"]),
+            Some("text/plain;charset=utf-8".to_string())
+        );
+        assert_eq!(
+            select_preferred_mime(&offered, &["image/png", "UTF8_STRING", "text/html"]),
+            Some("UTF8_STRING".to_string())
+        );
+        assert_eq!(select_preferred_mime(&offered, &["image/png"]), None);
+    }
+
+    #[test]
+    fn formats_uri_list_with_percent_encoding() {
+        let paths = vec![
+            PathBuf::from("/home/user/My Drawing.dwg"),
+            PathBuf::from("/tmp/çizim.dxf"),
+        ];
+        let encoded = String::from_utf8(format_uri_list(&paths)).unwrap();
+        assert_eq!(
+            encoded,
+            "file:///home/user/My%20Drawing.dwg\r\nfile:///tmp/%C3%A7izim.dxf\r\n"
+        );
     }
 }
