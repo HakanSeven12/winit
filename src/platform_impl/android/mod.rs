@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction, ToolType};
+use android_activity::input::{
+    Axis, InputEvent, KeyAction, Keycode, MetaState, MotionAction, ToolType,
+};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -18,6 +20,7 @@ use crate::error;
 use crate::error::EventLoopError;
 use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
+use crate::keyboard::ModifiersState;
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::Fullscreen;
 use crate::window::{
@@ -145,6 +148,8 @@ pub struct EventLoop<T: 'static> {
     combining_accent: Option<char>,
     /// The mouse buttons last reported held, as Android's button-state bits.
     mouse_buttons: u32,
+    /// The modifier keys last reported held.
+    modifiers: ModifiersState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +199,7 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             mouse_buttons: 0,
+            modifiers: ModifiersState::empty(),
             combining_accent: None,
         })
     }
@@ -237,6 +243,8 @@ impl<T: 'static> EventLoop<T> {
                 },
                 MainEvent::LostFocus => {
                     HAS_FOCUS.store(false, Ordering::Relaxed);
+                    // The release of a held key goes to the other window.
+                    self.set_modifiers(ModifiersState::empty(), callback);
                     callback(
                         event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
@@ -365,6 +373,35 @@ impl<T: 'static> EventLoop<T> {
         self.pending_redraw = pending_redraw;
     }
 
+    /// Every key and motion event says which modifiers are held; tell the
+    /// window when that changed.
+    fn update_modifiers<F>(&mut self, held: MetaState, callback: &mut F)
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        let mut modifiers = ModifiersState::empty();
+        modifiers.set(ModifiersState::SHIFT, held.shift_on());
+        modifiers.set(ModifiersState::CONTROL, held.ctrl_on());
+        modifiers.set(ModifiersState::ALT, held.alt_on());
+        modifiers.set(ModifiersState::SUPER, held.meta_on());
+        self.set_modifiers(modifiers, callback);
+    }
+
+    fn set_modifiers<F>(&mut self, modifiers: ModifiersState, callback: &mut F)
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        if modifiers == self.modifiers {
+            return;
+        }
+        self.modifiers = modifiers;
+        let event = event::Event::WindowEvent {
+            window_id: window::WindowId(WindowId),
+            event: event::WindowEvent::ModifiersChanged(modifiers.into()),
+        };
+        callback(event, self.window_target());
+    }
+
     /// A mouse reports as one: hover moves the cursor, buttons press and
     /// release, the wheel scrolls. Reported as touches, it panned like a
     /// finger and lost hover, the wheel and every button but the first.
@@ -453,6 +490,11 @@ impl<T: 'static> EventLoop<T> {
         F: FnMut(event::Event<T>, &RootAEL),
     {
         let mut input_status = InputStatus::Handled;
+        match event {
+            InputEvent::MotionEvent(motion) => self.update_modifiers(motion.meta_state(), callback),
+            InputEvent::KeyEvent(key) => self.update_modifiers(key.meta_state(), callback),
+            _ => {},
+        }
         match event {
             InputEvent::MotionEvent(motion_event)
                 if motion_event.pointer_count() > 0
